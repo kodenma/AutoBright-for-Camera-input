@@ -1,4 +1,4 @@
-﻿using AutoBrightnessApp.Models;
+using AutoBrightnessApp.Models;
 using AutoBrightnessApp.Services.Camera;
 using AutoBrightnessApp.Services.Display;
 
@@ -18,11 +18,13 @@ public record AutomationStatus(
 public sealed class AutomationController : IDisposable
 {
     private static readonly TimeSpan HistoryWindow = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan PreemptionBackoff = TimeSpan.FromSeconds(8);
     private static readonly double[] TimeConstantsSec = [0.0, 1.5, 3.0, 5.0, 8.0, 12.0, 18.0, 26.0, 38.0, 55.0];
 
     private readonly object _historyLock = new();
     private readonly List<HistoryEntry> _history = new();
     private readonly SemaphoreSlim _cycleLock = new(1, 1);
+    private readonly object _captureCtsLock = new();
 
     public AppConfig Config { get; private set; }
     public CameraIlluminanceService CameraService { get; } = new();
@@ -56,15 +58,26 @@ public sealed class AutomationController : IDisposable
     private volatile bool _isDisplayOff;
     public bool IsDisplayOff => _isDisplayOff;
 
+    private volatile bool _isSessionLocked;
+    public bool IsSessionLocked => _isSessionLocked;
+
+    private volatile bool _isSystemSuspended;
+    public bool IsSystemSuspended => _isSystemSuspended;
+
+    public bool IsCaptureSuspended => !_isEnabled || _isDisplayOff || _isSessionLocked || _isSystemSuspended;
+
     public event Action<bool>? EnabledStateChanged;
     public event Action<AutomationStatus>? StatusUpdated;
 
     private CancellationTokenSource? _loopCts;
+    private CancellationTokenSource? _activeCaptureCts;
     private ContinuousCameraSession? _continuousSession;
     private double? _filteredScore;
     private DateTime _lastFilterTime = DateTime.MinValue;
     private double? _lastAppliedFilteredScore;
     private DateTime _lastExternalCheckUtc = DateTime.MinValue;
+    private DateTime _cameraBackoffUntilUtc = DateTime.MinValue;
+    private bool _wasSecureDesktopBlocked;
 
     public AutomationController()
     {
@@ -81,9 +94,34 @@ public sealed class AutomationController : IDisposable
     public async Task InitializeAsync()
     {
         DebugLogger.Log("DEVICE_INIT", "カメラおよびディスプレイの検出を開始します。");
-        AvailableCameras = await CameraService.DiscoverColorCamerasAsync();
         AvailableMonitors = BrightnessManager.RefreshAllMonitors();
 
+        foreach (var mon in AvailableMonitors)
+        {
+            if (!Config.MonitorSettings.ContainsKey(mon.Id))
+            {
+                Config.MonitorSettings[mon.Id] = new MonitorSetting { MonitorId = mon.Id, Name = mon.Name };
+            }
+            DebugLogger.Log("MONITOR_FOUND", $"検出モニター: {mon.Name} (Id={mon.Id}, Type={mon.ConnectionType}, CurrentBrightness={mon.CurrentBrightness}%)");
+        }
+
+        // ロック画面中（Windows Hello 動作可能性あり）は起動時でもカメラを一切開かない
+        if (_isSessionLocked || DisplayPowerWatcher.IsWorkstationLockedOrSecureDesktop())
+        {
+            _isSessionLocked = true;
+            BrightnessManager.ConfigureMonitoring(false);
+            DebugLogger.Log("DEVICE_INIT", "ロック画面中のためカメラ初期化をアンロック後まで延期します。");
+            return;
+        }
+
+        await EnsureCamerasDiscoveredAsync();
+    }
+
+    private async Task EnsureCamerasDiscoveredAsync()
+    {
+        if (AvailableCameras.Count > 0) return;
+
+        AvailableCameras = await CameraService.DiscoverColorCamerasAsync();
         if (string.IsNullOrEmpty(Config.SelectedCameraId) && AvailableCameras.Count > 0)
         {
             Config.SelectedCameraId = AvailableCameras[0].Id;
@@ -99,15 +137,6 @@ public sealed class AutomationController : IDisposable
             }
             DebugLogger.Log("CAMERA_FOUND", $"検出カメラ: {cam.DisplayName} (Id={cam.Id}), 対応解像度数={cam.SupportedResolutions.Count}, 初期解像度={cam.DefaultResolution}");
         }
-
-        foreach (var mon in AvailableMonitors)
-        {
-            if (!Config.MonitorSettings.ContainsKey(mon.Id))
-            {
-                Config.MonitorSettings[mon.Id] = new MonitorSetting { MonitorId = mon.Id, Name = mon.Name };
-            }
-            DebugLogger.Log("MONITOR_FOUND", $"検出モニター: {mon.Name} (Id={mon.Id}, Type={mon.ConnectionType}, CurrentBrightness={mon.CurrentBrightness}%)");
-        }
     }
 
     private bool IsMonitorEnabled(string monitorId)
@@ -117,7 +146,7 @@ public sealed class AutomationController : IDisposable
 
     private void OnManualBrightnessChanged(string monitorId, int detectedBrightness)
     {
-        if (!_isEnabled || _isDisplayOff) return;
+        if (IsCaptureSuspended) return;
 
         DebugLogger.Log("MANUAL_PAUSE", $"手動輝度変更を検知したため自動調整を一時停止します: Monitor={monitorId}, Brightness={detectedBrightness}%");
         SetEnabled(false, pausedByManualChange: true);
@@ -144,36 +173,135 @@ public sealed class AutomationController : IDisposable
 
         if (isOff)
         {
-            BrightnessManager.ConfigureMonitoring(false);
-            BrightnessManager.CancelAllFades();
-            _ = HandleDisplayTurnedOffAsync();
+            SuspendCameraAndMonitoring();
         }
         else
         {
-            if (_isEnabled)
+            // 画面オン直後にロック画面（Windows Hello 認証画面）にいる場合は絶対にカメラを開かない
+            if (_isSessionLocked || DisplayPowerWatcher.IsWorkstationLockedOrSecureDesktop())
+            {
+                _isSessionLocked = true;
+                DebugLogger.Log("DISPLAY_POWER", "画面オン時にロック画面を検知したため、アンロックまでカメラを無効のまま維持します。");
+                PublishSuspendedStatus();
+                return;
+            }
+
+            if (!IsCaptureSuspended)
             {
                 BrightnessManager.ConfigureMonitoring(true, IsMonitorEnabled);
-                _ = HandleDisplayTurnedOnAsync();
+                _ = ResumeAfterDelayAsync(delayMs: 350);
             }
             else
             {
-                string key = _isPausedByManualOverride ? "StatePausedManual" : "StateDisabled";
-                StatusUpdated?.Invoke(new AutomationStatus(DateTime.Now, null, _filteredScore, null, key, []));
+                PublishSuspendedStatus();
             }
         }
     }
 
-    private async Task HandleDisplayTurnedOffAsync()
+    public void OnSessionLockStateChanged(bool isLocked)
     {
+        if (_isSessionLocked == isLocked) return;
+        _isSessionLocked = isLocked;
+
+        DebugLogger.Log("SESSION_LOCK", isLocked
+            ? "Windows ロック画面を検知しました。Windows Hello との競合を防ぐためカメラを即座に解放します。"
+            : "Windows ロック解除を検知しました。");
+
+        if (isLocked)
+        {
+            SuspendCameraAndMonitoring();
+        }
+        else
+        {
+            if (!IsCaptureSuspended)
+            {
+                BrightnessManager.ConfigureMonitoring(true, IsMonitorEnabled);
+                // Windows Hello 側のカメラ解放が完全に終わるまで短い待機を入れてから再開
+                _ = ResumeAfterDelayAsync(delayMs: 1000);
+            }
+            else
+            {
+                PublishSuspendedStatus();
+            }
+        }
+    }
+
+    public void OnSystemSuspendStateChanged(bool isSuspended)
+    {
+        if (_isSystemSuspended == isSuspended) return;
+        _isSystemSuspended = isSuspended;
+
+        DebugLogger.Log("SYSTEM_POWER", isSuspended
+            ? "システムのスリープ移行を検知しました。カメラを解放します。"
+            : "システムのスリープ復帰を検知しました。");
+
+        if (isSuspended)
+        {
+            SuspendCameraAndMonitoring();
+        }
+        else
+        {
+            if (_isSessionLocked || DisplayPowerWatcher.IsWorkstationLockedOrSecureDesktop())
+            {
+                _isSessionLocked = true;
+                DebugLogger.Log("SYSTEM_POWER", "スリープ復帰時にロック画面を検知したため、アンロックまで停止を維持します。");
+                PublishSuspendedStatus();
+                return;
+            }
+
+            if (!IsCaptureSuspended)
+            {
+                BrightnessManager.ConfigureMonitoring(true, IsMonitorEnabled);
+                _ = ResumeAfterDelayAsync(delayMs: 1000);
+            }
+            else
+            {
+                PublishSuspendedStatus();
+            }
+        }
+    }
+
+    private void SuspendCameraAndMonitoring()
+    {
+        CancelActiveCapture();
+        BrightnessManager.ConfigureMonitoring(false);
+        BrightnessManager.CancelAllFades();
+        PublishSuspendedStatus();
+        _ = ReleaseCameraImmediateAsync();
+    }
+
+    private void PublishSuspendedStatus()
+    {
+        string key = GetCurrentSuspendedStatusKey();
+        StatusUpdated?.Invoke(new AutomationStatus(DateTime.Now, null, _filteredScore, null, key, []));
+    }
+
+    private string GetCurrentSuspendedStatusKey()
+    {
+        if (!_isEnabled)
+            return _isPausedByManualOverride ? "StatePausedManual" : "StateDisabled";
+        if (_isSessionLocked)
+            return "StateSessionLocked";
+        if (_isDisplayOff || _isSystemSuspended)
+            return "StateDisplayOff";
+        return "StateDisabled";
+    }
+
+    private async Task ReleaseCameraImmediateAsync(string? explicitStatusKey = null)
+    {
+        // ロック・画面オフ時は進行中計測のキャンセルに続き、連続セッションを即座に破棄する
         await _cycleLock.WaitAsync();
         try
         {
-            if (_continuousSession != null)
+            await DisposeContinuousSessionLockedAsync();
+            if (explicitStatusKey != null)
             {
-                await _continuousSession.DisposeAsync();
-                _continuousSession = null;
+                StatusUpdated?.Invoke(new AutomationStatus(DateTime.Now, null, _filteredScore, null, explicitStatusKey, []));
             }
-            StatusUpdated?.Invoke(new AutomationStatus(DateTime.Now, null, _filteredScore, null, "StateDisplayOff", []));
+            else if (IsCaptureSuspended)
+            {
+                PublishSuspendedStatus();
+            }
         }
         finally
         {
@@ -181,12 +309,43 @@ public sealed class AutomationController : IDisposable
         }
     }
 
-    private async Task HandleDisplayTurnedOnAsync()
+    private async Task DisposeContinuousSessionLockedAsync()
     {
-        await Task.Delay(300);
-        if (!_isDisplayOff && _isEnabled)
+        if (_continuousSession != null)
         {
+            var session = _continuousSession;
+            _continuousSession = null;
+            session.CameraPreempted -= OnCameraSessionPreempted;
+            try
+            {
+                await session.DisposeAsync();
+            }
+            catch { }
+        }
+    }
+
+    private void OnCameraSessionPreempted(string reason)
+    {
+        _cameraBackoffUntilUtc = DateTime.UtcNow + PreemptionBackoff;
+        DebugLogger.Log("CAMERA_BACKOFF", $"カメラの他プロセス占有を検知 ({reason})。{PreemptionBackoff.TotalSeconds:F0}秒間カメラへの再アクセスを待機します。");
+        _ = ReleaseCameraImmediateAsync("StateSkipped");
+    }
+
+    private async Task ResumeAfterDelayAsync(int delayMs)
+    {
+        await Task.Delay(delayMs);
+        if (!IsCaptureSuspended && !DisplayPowerWatcher.IsWorkstationLockedOrSecureDesktop())
+        {
+            _cameraBackoffUntilUtc = DateTime.MinValue;
             await RunSingleCycleAsync(forceApply: true);
+        }
+    }
+
+    private void CancelActiveCapture()
+    {
+        lock (_captureCtsLock)
+        {
+            try { _activeCaptureCts?.Cancel(); } catch { }
         }
     }
 
@@ -209,40 +368,30 @@ public sealed class AutomationController : IDisposable
 
         if (!enabled)
         {
+            CancelActiveCapture();
             BrightnessManager.ConfigureMonitoring(false);
             BrightnessManager.CancelAllFades();
             EnabledStateChanged?.Invoke(false);
-            _ = ReleaseCameraOnDisableAsync(_isPausedByManualOverride ? "StatePausedManual" : "StateDisabled");
+            PublishSuspendedStatus();
+            _ = ReleaseCameraImmediateAsync();
         }
         else
         {
             BrightnessManager.ResetAllTracking();
-            BrightnessManager.ConfigureMonitoring(!_isDisplayOff, IsMonitorEnabled);
+            bool canMonitor = !IsCaptureSuspended;
+            BrightnessManager.ConfigureMonitoring(canMonitor, IsMonitorEnabled);
             _lastAppliedFilteredScore = null;
+            _cameraBackoffUntilUtc = DateTime.MinValue;
             EnabledStateChanged?.Invoke(true);
 
-            if (!_isDisplayOff)
+            if (canMonitor && !DisplayPowerWatcher.IsWorkstationLockedOrSecureDesktop())
             {
                 _ = RunSingleCycleAsync(forceApply: true);
             }
-        }
-    }
-
-    private async Task ReleaseCameraOnDisableAsync(string statusKey)
-    {
-        await _cycleLock.WaitAsync();
-        try
-        {
-            if (_continuousSession != null)
+            else
             {
-                await _continuousSession.DisposeAsync();
-                _continuousSession = null;
+                PublishSuspendedStatus();
             }
-            StatusUpdated?.Invoke(new AutomationStatus(DateTime.Now, null, _filteredScore, null, statusKey, []));
-        }
-        finally
-        {
-            _cycleLock.Release();
         }
     }
 
@@ -256,6 +405,7 @@ public sealed class AutomationController : IDisposable
 
     private void CancelLoopOnly()
     {
+        CancelActiveCapture();
         _loopCts?.Cancel();
         _loopCts?.Dispose();
         _loopCts = null;
@@ -269,18 +419,15 @@ public sealed class AutomationController : IDisposable
         await _cycleLock.WaitAsync();
         try
         {
-            if (_continuousSession != null)
-            {
-                await _continuousSession.DisposeAsync();
-                _continuousSession = null;
-            }
+            await DisposeContinuousSessionLockedAsync();
 
             _filteredScore = null;
             _lastAppliedFilteredScore = null;
+            _cameraBackoffUntilUtc = DateTime.MinValue;
 
-            // 全カメラ再列挙は高負荷なため、未検出または選択カメラ不在時のみ実行する
-            if (AvailableCameras.Count == 0 ||
-                !AvailableCameras.Any(c => c.Id == Config.SelectedCameraId))
+            // 全カメラ再列挙は高負荷かつロック中厳禁なため、アンロック時のみ必要に応じ実行
+            if (!_isSessionLocked && !DisplayPowerWatcher.IsWorkstationLockedOrSecureDesktop() &&
+                (AvailableCameras.Count == 0 || !AvailableCameras.Any(c => c.Id == Config.SelectedCameraId)))
             {
                 AvailableCameras = await CameraService.DiscoverColorCamerasAsync();
             }
@@ -294,17 +441,12 @@ public sealed class AutomationController : IDisposable
             _cycleLock.Release();
         }
 
-        bool canRun = _isEnabled && !_isDisplayOff;
+        bool canRun = !IsCaptureSuspended && !DisplayPowerWatcher.IsWorkstationLockedOrSecureDesktop();
         StartLoop(runImmediately: canRun);
 
-        if (!_isEnabled)
+        if (!canRun)
         {
-            string key = _isPausedByManualOverride ? "StatePausedManual" : "StateDisabled";
-            StatusUpdated?.Invoke(new AutomationStatus(DateTime.Now, null, null, null, key, []));
-        }
-        else if (_isDisplayOff)
-        {
-            StatusUpdated?.Invoke(new AutomationStatus(DateTime.Now, null, null, null, "StateDisplayOff", []));
+            PublishSuspendedStatus();
         }
     }
 
@@ -312,7 +454,7 @@ public sealed class AutomationController : IDisposable
     {
         PowerEfficiencyService.ApplyBackgroundThreadEfficiency();
 
-        if (runImmediately && _isEnabled && !_isDisplayOff)
+        if (runImmediately && !IsCaptureSuspended)
         {
             await RunSingleCycleAsync(forceApply: true, ct);
         }
@@ -327,7 +469,7 @@ public sealed class AutomationController : IDisposable
 
                 await Task.Delay(delayMs, ct);
 
-                if (_isEnabled && !_isDisplayOff)
+                if (!IsCaptureSuspended)
                 {
                     await RunSingleCycleAsync(forceApply: false, ct);
                 }
@@ -338,16 +480,28 @@ public sealed class AutomationController : IDisposable
 
     public async Task RunSingleCycleAsync(bool forceApply = true, CancellationToken ct = default)
     {
-        if (!_isEnabled)
+        if (IsCaptureSuspended)
         {
-            string key = _isPausedByManualOverride ? "StatePausedManual" : "StateDisabled";
-            StatusUpdated?.Invoke(new AutomationStatus(DateTime.Now, null, _filteredScore, null, key, []));
+            PublishSuspendedStatus();
             return;
         }
 
-        if (_isDisplayOff)
+        // ロック画面および UAC 等のセキュアデスクトップを同期チェック（イベント遅延・通知漏れ対策）
+        if (DisplayPowerWatcher.IsWorkstationLockedOrSecureDesktop())
         {
-            StatusUpdated?.Invoke(new AutomationStatus(DateTime.Now, null, _filteredScore, null, "StateDisplayOff", []));
+            if (!_wasSecureDesktopBlocked)
+            {
+                _wasSecureDesktopBlocked = true;
+                DebugLogger.Log("SECURE_DESKTOP", "ロック画面またはセキュアデスクトップを検知したためカメラを解放・スキップします。");
+            }
+            await ReleaseCameraImmediateAsync("StateSessionLocked");
+            return;
+        }
+        _wasSecureDesktopBlocked = false;
+
+        // 他プロセス（Windows Hello / Zoom 等）に譲った直後のクールダウン期間中はカメラへ再アクセスしない
+        if (!forceApply && DateTime.UtcNow < _cameraBackoffUntilUtc)
+        {
             return;
         }
 
@@ -357,9 +511,23 @@ public sealed class AutomationController : IDisposable
             await _cycleLock.WaitAsync(ct);
         }
 
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        lock (_captureCtsLock) { _activeCaptureCts = linkedCts; }
+
         try
         {
-            if (!_isEnabled || _isDisplayOff) return;
+            if (IsCaptureSuspended || DisplayPowerWatcher.IsWorkstationLockedOrSecureDesktop())
+            {
+                await DisposeContinuousSessionLockedAsync();
+                PublishSuspendedStatus();
+                return;
+            }
+
+            // ロック中起動で延期していたカメラ検出を初回アンロック時に自動補完
+            if (AvailableCameras.Count == 0)
+            {
+                await EnsureCamerasDiscoveredAsync();
+            }
 
             // 外部モニター（DDC/CI）の手動変更チェック（I2C負荷を抑えるため最小3秒間隔）
             if (!forceApply && (DateTime.UtcNow - _lastExternalCheckUtc).TotalSeconds >= 3.0)
@@ -372,7 +540,7 @@ public sealed class AutomationController : IDisposable
                 }
             }
 
-            if (!_isEnabled || _isDisplayOff) return;
+            if (IsCaptureSuspended || linkedCts.IsCancellationRequested) return;
 
             var camera = AvailableCameras.FirstOrDefault(c => c.Id == Config.SelectedCameraId);
             if (camera == null)
@@ -390,6 +558,7 @@ public sealed class AutomationController : IDisposable
             {
                 bool needRestartSession = _continuousSession == null ||
                                           !_continuousSession.IsRunning ||
+                                          _continuousSession.IsPreempted ||
                                           _continuousSession.CameraId != camera.Id ||
                                           _continuousSession.TargetResolution != targetRes ||
                                           !string.Equals(_continuousSession.PowerlineMode, powerlineMode, StringComparison.OrdinalIgnoreCase);
@@ -398,21 +567,29 @@ public sealed class AutomationController : IDisposable
                 {
                     if (_continuousSession != null)
                     {
-                        await _continuousSession.DisposeAsync();
-                        _continuousSession = null;
-                        await Task.Delay(200, ct);
+                        await DisposeContinuousSessionLockedAsync();
+                        await Task.Delay(200, linkedCts.Token);
                     }
 
-                    _continuousSession = new ContinuousCameraSession(camera, targetRes, powerlineMode);
-                    if (!await _continuousSession.StartAsync())
+                    if (IsCaptureSuspended || DisplayPowerWatcher.IsWorkstationLockedOrSecureDesktop())
                     {
-                        await _continuousSession.DisposeAsync();
-                        _continuousSession = null;
+                        return;
+                    }
+
+                    var newSession = new ContinuousCameraSession(camera, targetRes, powerlineMode);
+                    newSession.CameraPreempted += OnCameraSessionPreempted;
+                    if (!await newSession.StartAsync())
+                    {
+                        newSession.CameraPreempted -= OnCameraSessionPreempted;
+                        await newSession.DisposeAsync();
+                        _cameraBackoffUntilUtc = DateTime.UtcNow + PreemptionBackoff;
                         DebugLogger.Log("CYCLE_SKIP", $"連続撮影セッション開始失敗（カメラ使用中の可能性）: {camera.DisplayName}");
                         StatusUpdated?.Invoke(new AutomationStatus(DateTime.Now, null, _filteredScore, null, "StateSkipped", []));
                         return;
                     }
-                    await Task.Delay(450, ct);
+
+                    _continuousSession = newSession;
+                    await Task.Delay(450, linkedCts.Token);
                 }
 
                 measurement = await _continuousSession!.GetLatestMeasurementAsync();
@@ -421,18 +598,28 @@ public sealed class AutomationController : IDisposable
             {
                 if (_continuousSession != null)
                 {
-                    await _continuousSession.DisposeAsync();
-                    _continuousSession = null;
-                    await Task.Delay(200, ct);
+                    await DisposeContinuousSessionLockedAsync();
+                    await Task.Delay(200, linkedCts.Token);
                 }
 
-                measurement = await CameraService.MeasureOnceAsync(camera, targetRes, powerlineMode, ct);
+                measurement = await CameraService.MeasureOnceAsync(camera, targetRes, powerlineMode, linkedCts.Token);
             }
 
-            if (!_isEnabled || _isDisplayOff) return;
+            if (IsCaptureSuspended || linkedCts.IsCancellationRequested || DisplayPowerWatcher.IsWorkstationLockedOrSecureDesktop())
+            {
+                if (IsCaptureSuspended || DisplayPowerWatcher.IsWorkstationLockedOrSecureDesktop())
+                {
+                    await DisposeContinuousSessionLockedAsync();
+                }
+                return;
+            }
 
             if (measurement == null)
             {
+                if (!forceApply)
+                {
+                    _cameraBackoffUntilUtc = DateTime.UtcNow + PreemptionBackoff;
+                }
                 DebugLogger.Log("CYCLE_SKIP", $"フレーム取得失敗またはカメラ使用中スキップ: {camera.DisplayName}");
                 StatusUpdated?.Invoke(new AutomationStatus(DateTime.Now, null, _filteredScore, null, "StateSkipped", []));
                 return;
@@ -449,9 +636,14 @@ public sealed class AutomationController : IDisposable
                 ? $", 保存画像={measurement.SavedImageFileName}"
                 : "";
 
+            string metaLogStr = measurement.ExposureTimeMs is double expMs
+                ? $", 方式={measurement.EstimationMode}, 露出={expMs:F2}ms, ISO={(measurement.IsoSpeed?.ToString("F0") ?? "N/A")}, EV100={(measurement.Ev100?.ToString("F2") ?? "N/A")}, Range={measurement.NominalRange}"
+                : $", 方式={measurement.EstimationMode}, Range={measurement.NominalRange}";
+
             string visualLogStr =
                 $"カメラ={measurement.CameraName} ({measurement.Width}x{measurement.Height}), " +
-                $"RawY={measurement.RawMedianY:F1}, LinearY={measurement.LinearBaseLuma:F1}, " +
+                $"RawY={measurement.RawMedianY:F1}, LinearY={measurement.LinearBaseLuma:F1}" +
+                $"{metaLogStr}, " +
                 $"暗所補正={measurement.DarkDampingFactor:F2}x, 高照度補正={measurement.HighLightMultiplier:F2}x, " +
                 $"純ノイズ={measurement.NoiseLevel:F2}, 正規化ノイズ={measurement.NormalizedNoise:F2}, " +
                 $"暗部率={measurement.DarkRatio:P1}, 明部率={measurement.BrightRatio:P1}, 飽和率={measurement.ClippedRatio:P1}, " +
@@ -488,13 +680,27 @@ public sealed class AutomationController : IDisposable
                 int offset = Config.MonitorSettings.TryGetValue(mon.Id, out var setting) ? setting.BrightnessOffset : 0;
                 int finalTarget = Math.Clamp(baseTarget + offset, 0, 100);
                 DebugLogger.Log("MONITOR_SET", $"モニター輝度適用開始: {mon.Name} ({mon.Id}), 基準={baseTarget}%, オフセット={offset:+#;-#;0}%, 最終目標={finalTarget}%, フェードLv={Config.OutputFadeLevel}");
-                BrightnessManager.StartFadeToBrightness(mon.Id, finalTarget, Config.OutputFadeLevel, ct);
+                BrightnessManager.StartFadeToBrightness(mon.Id, finalTarget, Config.OutputFadeLevel, linkedCts.Token);
             }
 
             StatusUpdated?.Invoke(new AutomationStatus(DateTime.Now, measurement, smoothedScore, baseTarget, "StateUpdated", []));
         }
+        catch (OperationCanceledException)
+        {
+            if (IsCaptureSuspended)
+            {
+                await DisposeContinuousSessionLockedAsync();
+            }
+        }
         finally
         {
+            lock (_captureCtsLock)
+            {
+                if (ReferenceEquals(_activeCaptureCts, linkedCts))
+                {
+                    _activeCaptureCts = null;
+                }
+            }
             _cycleLock.Release();
         }
     }
@@ -545,12 +751,13 @@ public sealed class AutomationController : IDisposable
         BrightnessManager.ResetAllTracking();
         _lastAppliedFilteredScore = null;
         _filteredScore = null;
+        _cameraBackoffUntilUtc = DateTime.MinValue;
 
         if (!_isEnabled)
         {
             SetEnabled(true, pausedByManualChange: false);
         }
-        else if (!_isDisplayOff)
+        else if (!IsCaptureSuspended && !DisplayPowerWatcher.IsWorkstationLockedOrSecureDesktop())
         {
             _ = RunSingleCycleAsync(forceApply: true);
         }
@@ -567,6 +774,7 @@ public sealed class AutomationController : IDisposable
         {
             var session = _continuousSession;
             _continuousSession = null;
+            session.CameraPreempted -= OnCameraSessionPreempted;
             try
             {
                 await Task.WhenAny(session.DisposeAsync().AsTask(), Task.Delay(1500));
@@ -591,6 +799,7 @@ public sealed class AutomationController : IDisposable
         {
             var session = _continuousSession;
             _continuousSession = null;
+            session.CameraPreempted -= OnCameraSessionPreempted;
             _ = Task.Run(async () =>
             {
                 try { await session.DisposeAsync(); } catch { }

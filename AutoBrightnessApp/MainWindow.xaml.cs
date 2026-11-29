@@ -298,6 +298,21 @@ public partial class MainWindow : Window
         if (status.Measurement is { } m)
         {
             string flickerInfo = LocalizationService.FormatAppliedFlickerStatus(m.AppliedPowerlineFrequency);
+            string detailLine = m.ExposureTimeMs is double expMs && m.Ev100 is double ev100
+                ? LocalizationService.Format(
+                    "StatusDetailMetadata",
+                    m.EstimationMode,
+                    expMs,
+                    m.IsoSpeed is double iso ? $"{iso:F0}" : "-",
+                    ev100,
+                    m.BrightRatio * 100.0,
+                    flickerInfo)
+                : LocalizationService.Format(
+                    "StatusDetailImage",
+                    m.DarkDampingFactor,
+                    m.HighLightMultiplier,
+                    m.BrightRatio * 100.0,
+                    flickerInfo);
 
             StatusText.Text = LocalizationService.Format(
                 "StatusFormat",
@@ -308,12 +323,9 @@ public partial class MainWindow : Window
                 status.FilteredScore ?? m.NormalizedScore,
                 m.NormalizedScore,
                 m.RawMedianY,
-                m.DarkDampingFactor,
-                m.HighLightMultiplier,
                 status.TargetBaseBrightness ?? 0,
                 note,
-                flickerInfo,
-                m.BrightRatio * 100.0
+                detailLine
             );
         }
         else

@@ -12,7 +12,7 @@
 		<AssemblyTitle>AutoBright for Camera input</AssemblyTitle>
 		<Product>AutoBright for Camera input</Product>
 		<Authors>kodenma</Authors>
-		<Version>1.0.0</Version>
+		<Version>2.0.0</Version>
 
 		<!-- 配布用単一EXE設定（.NET未インストールPCでも単体動作） -->
 		<RuntimeIdentifier>win-x64</RuntimeIdentifier>

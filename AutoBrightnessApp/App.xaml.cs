@@ -1,11 +1,11 @@
 ﻿using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows;
-using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using AutoBrightnessApp.Services;
+using AutoBrightnessApp.Services.Display;
 using AutoBrightnessApp.Views;
 using WinForms = System.Windows.Forms;
 
@@ -15,25 +15,6 @@ public partial class App : Application
 {
     private const string MutexName = "AutoBright_CameraInput_SingleInstance_Mutex";
     private const string ActivateEventName = "AutoBright_CameraInput_ActivateWindow_Event";
-
-    private const int WM_POWERBROADCAST = 0x0218;
-    private const int PBT_POWERSETTINGCHANGE = 0x8013;
-    private static readonly Guid GUID_CONSOLE_DISPLAY_STATE = new("6FE69556-704A-47A0-8F24-C28D936FDA47");
-    private static readonly Guid GUID_MONITOR_POWER_ON = new("02731015-4510-4526-99E6-E5A17EBD1AEA");
-
-    [StructLayout(LayoutKind.Sequential, Pack = 4)]
-    private struct POWERBROADCAST_SETTING
-    {
-        public Guid PowerSetting;
-        public uint DataLength;
-        public byte Data;
-    }
-
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern IntPtr RegisterPowerSettingNotification(IntPtr hRecipient, ref Guid PowerSettingGuid, int Flags);
-
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern bool UnregisterPowerSettingNotification(IntPtr Handle);
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool DestroyIcon(IntPtr hIcon);
@@ -56,9 +37,7 @@ public partial class App : Application
     private IntPtr _normalTrayIconHandle = IntPtr.Zero;
     private IntPtr _pausedTrayIconHandle = IntPtr.Zero;
 
-    private HwndSource? _powerMessageSource;
-    private IntPtr _consoleDisplayNotifyHandle = IntPtr.Zero;
-    private IntPtr _monitorPowerNotifyHandle = IntPtr.Zero;
+    private DisplayPowerWatcher? _powerAndLockWatcher;
 
     private bool _isExiting;
 
@@ -88,6 +67,7 @@ public partial class App : Application
         StartActivateListener();
 
         _controller = new AutomationController();
+        SetupDisplayPowerNotifications();
         await _controller.InitializeAsync();
 
         if (!_controller.Config.HasAcceptedDisclaimer)
@@ -105,12 +85,11 @@ public partial class App : Application
         }
 
         SetupTrayIcon();
-        SetupDisplayPowerNotifications();
 
         LocalizationService.LanguageChanged += UpdateTrayMenuLocalization;
         _controller.EnabledStateChanged += OnControllerEnabledStateChanged;
 
-        _controller.StartLoop(runImmediately: true);
+        _controller.StartLoop(runImmediately: !_controller.IsCaptureSuspended);
 
         bool isSilentStartup = e.Args.Any(a =>
             a.Equals("--startup", StringComparison.OrdinalIgnoreCase) ||
@@ -360,62 +339,25 @@ public partial class App : Application
     {
         try
         {
-            var parameters = new HwndSourceParameters("AutoBrightPowerSink")
-            {
-                Width = 0,
-                Height = 0,
-                WindowStyle = 0
-            };
-            _powerMessageSource = new HwndSource(parameters);
-            _powerMessageSource.AddHook(WndProc);
+            _powerAndLockWatcher = new DisplayPowerWatcher();
+            _powerAndLockWatcher.DisplayPowerChanged += isOn => _controller?.OnDisplayPowerStateChanged(isOn);
+            _powerAndLockWatcher.SessionLockChanged += isLocked => _controller?.OnSessionLockStateChanged(isLocked);
+            _powerAndLockWatcher.SystemSuspendChanged += isSuspended => _controller?.OnSystemSuspendStateChanged(isSuspended);
 
-            Guid consoleGuid = GUID_CONSOLE_DISPLAY_STATE;
-            Guid monitorGuid = GUID_MONITOR_POWER_ON;
-            _consoleDisplayNotifyHandle = RegisterPowerSettingNotification(_powerMessageSource.Handle, ref consoleGuid, 0);
-            _monitorPowerNotifyHandle = RegisterPowerSettingNotification(_powerMessageSource.Handle, ref monitorGuid, 0);
+            if (_powerAndLockWatcher.IsSessionLocked)
+            {
+                _controller?.OnSessionLockStateChanged(true);
+            }
         }
         catch { }
-    }
-
-    private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
-    {
-        if (msg == WM_POWERBROADCAST && wParam.ToInt32() == PBT_POWERSETTINGCHANGE && lParam != IntPtr.Zero)
-        {
-            try
-            {
-                var setting = Marshal.PtrToStructure<POWERBROADCAST_SETTING>(lParam);
-                if (setting.PowerSetting == GUID_CONSOLE_DISPLAY_STATE ||
-                    setting.PowerSetting == GUID_MONITOR_POWER_ON)
-                {
-                    bool isDisplayOn = setting.Data != 0;
-                    _controller?.OnDisplayPowerStateChanged(isDisplayOn);
-                }
-            }
-            catch { }
-        }
-        return IntPtr.Zero;
     }
 
     private void CleanupPowerNotifications()
     {
         try
         {
-            if (_consoleDisplayNotifyHandle != IntPtr.Zero)
-            {
-                UnregisterPowerSettingNotification(_consoleDisplayNotifyHandle);
-                _consoleDisplayNotifyHandle = IntPtr.Zero;
-            }
-            if (_monitorPowerNotifyHandle != IntPtr.Zero)
-            {
-                UnregisterPowerSettingNotification(_monitorPowerNotifyHandle);
-                _monitorPowerNotifyHandle = IntPtr.Zero;
-            }
-            if (_powerMessageSource != null)
-            {
-                _powerMessageSource.RemoveHook(WndProc);
-                _powerMessageSource.Dispose();
-                _powerMessageSource = null;
-            }
+            _powerAndLockWatcher?.Dispose();
+            _powerAndLockWatcher = null;
         }
         catch { }
     }
